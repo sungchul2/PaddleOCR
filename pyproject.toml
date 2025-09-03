@@ -14,7 +14,7 @@ maintainers = [
     {name = "PaddlePaddle", email = "Paddle-better@baidu.com"},
 ]
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.9"
 keywords = [
     "ocr",
     "textdetection",
@@ -42,6 +42,8 @@ dependencies = [
     "paddlex[ocr-core]>=3.2.0,<3.3.0",
     "PyYAML>=6",
     "typing-extensions>=4.12",
+    "paddlepaddle-gpu @ https://paddle-whl.bj.bcebos.com/stable/cu118/paddlepaddle-gpu/paddlepaddle_gpu-3.1.0-cp311-cp311-linux_x86_64.whl",
+    "mlflow>=3.1.4",
 ]
 
 [project.urls]

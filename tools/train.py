@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(__dir__, "..")))
 import yaml
 import paddle
 import paddle.distributed as dist
+import collections.abc
 
 from ppocr.data import build_dataloader, set_signal_handlers
 from ppocr.modeling.architectures import build_model
@@ -221,28 +222,84 @@ def main(config, device, logger, vdl_writer, seed):
         model = paddle.DataParallel(
             model, find_unused_parameters=find_unused_parameters
         )
-    # start train
-    program.train(
-        config,
-        train_dataloader,
-        valid_dataloader,
-        device,
-        model,
-        loss_class,
-        optimizer,
-        lr_scheduler,
-        post_process_class,
-        eval_class,
-        pre_best_model_dict,
-        logger,
-        step_pre_epoch,
-        vdl_writer,
-        scaler,
-        amp_level,
-        amp_custom_black_list,
-        amp_custom_white_list,
-        amp_dtype,
-    )
+
+    import mlflow
+
+    def flatten_dict(d, parent_key="", sep="."):
+        items = []
+        for k, v in d.items():
+            new_key = parent_key + sep + k if parent_key else k
+            if isinstance(v, collections.abc.MutableMapping):
+                items.extend(flatten_dict(v, new_key, sep=sep).items())
+            elif isinstance(v, list):
+                items.append((new_key, str(v)))
+            else:
+                if isinstance(v, (str, bool, int, float, type(None))):
+                    items.append((new_key, v))
+        return dict(items)
+
+    if os.getenv("MLFLOW_TRACKING_URI"):
+        logger.info("MLflow logging is enabled.")
+        mlflow.set_tracking_uri(os.getenv("MLFLOW_TRACKING_URI"))
+        experiment_name = os.getenv("MLFLOW_EXPERIMENT_NAME", "Default")
+        mlflow.set_experiment(experiment_name)
+        mlflow.paddle.autolog(log_models=True, disable=False)
+        run_name = os.getenv("MLFLOW_RUN_NAME", "paddle_ocr_run")
+        with mlflow.start_run(run_name=run_name) as run:
+            logger.info(f"MLflow run started. Run ID: {run.info.run_id}")
+            try:
+                flat_config = flatten_dict(config)
+                for k, v in list(flat_config.items()):
+                    if isinstance(v, str) and len(v) > 250:
+                        flat_config[k] = v[:247] + "..."
+                mlflow.log_params(flat_config)
+            except Exception as e:
+                logger.warning(f"Failed to log config to MLflow: {e}")
+
+            program.train(
+                config,
+                train_dataloader,
+                valid_dataloader,
+                device,
+                model,
+                loss_class,
+                optimizer,
+                lr_scheduler,
+                post_process_class,
+                eval_class,
+                pre_best_model_dict,
+                logger,
+                step_pre_epoch,
+                vdl_writer,
+                scaler,
+                amp_level,
+                amp_custom_black_list,
+                amp_custom_white_list,
+                amp_dtype,
+            )
+    else:
+        logger.info("MLflow logging is disabled. Set MLFLOW_TRACKING_URI to enable.")
+        program.train(
+            config,
+            train_dataloader,
+            valid_dataloader,
+            device,
+            model,
+            loss_class,
+            optimizer,
+            lr_scheduler,
+            post_process_class,
+            eval_class,
+            pre_best_model_dict,
+            logger,
+            step_pre_epoch,
+            vdl_writer,
+            scaler,
+            amp_level,
+            amp_custom_black_list,
+            amp_custom_white_list,
+            amp_dtype,
+        )
 
 
 def test_reader(config, device, logger):

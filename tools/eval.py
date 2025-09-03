@@ -24,6 +24,8 @@ sys.path.insert(0, __dir__)
 sys.path.insert(0, os.path.abspath(os.path.join(__dir__, "..")))
 
 import paddle
+import mlflow
+import collections.abc
 from ppocr.data import build_dataloader, set_signal_handlers
 from ppocr.modeling.architectures import build_model
 from ppocr.postprocess import build_post_process
@@ -175,7 +177,54 @@ def main():
     for k, v in metric.items():
         logger.info("{}:{}".format(k, v))
 
+    return metric
+
 
 if __name__ == "__main__":
     config, device, logger, vdl_writer = program.preprocess()
-    main()
+    
+    def flatten_dict(d, parent_key="", sep="."):
+        items = []
+        for k, v in d.items():
+            new_key = parent_key + sep + k if parent_key else k
+            if isinstance(v, collections.abc.MutableMapping):
+                items.extend(flatten_dict(v, new_key, sep=sep).items())
+            elif isinstance(v, list):
+                items.append((new_key, str(v)))
+            else:
+                if isinstance(v, (str, bool, int, float, type(None))):
+                    items.append((new_key, v))
+        return dict(items)
+
+    if os.getenv("MLFLOW_TRACKING_URI"):
+        logger.info("MLflow logging is enabled for evaluation.")
+        mlflow.set_tracking_uri(os.getenv("MLFLOW_TRACKING_URI"))
+        experiment_name = os.getenv("MLFLOW_EXPERIMENT_NAME", "Default_Eval")
+        mlflow.set_experiment(experiment_name)
+        run_name = os.getenv("MLFLOW_RUN_NAME", "paddle_ocr_eval_run")
+        with mlflow.start_run(run_name=run_name) as run:
+            logger.info(f"MLflow run started for evaluation. Run ID: {run.info.run_id}")
+            
+            version_tag = os.getenv("MLFLOW_RUN_TAG_VERSION")
+            if version_tag:
+                mlflow.set_tag("version", version_tag)
+                logger.info(f"Tagged run with version: {version_tag}")
+                
+            try:
+                flat_config = flatten_dict(config)
+                for k, v in list(flat_config.items()):
+                    if isinstance(v, str) and len(v) > 250:
+                        flat_config[k] = v[:247] + "..."
+                mlflow.log_params(flat_config)
+            except Exception as e:
+                logger.warning(f"Failed to log config to MLflow: {e}")
+
+            final_metrics = main()
+
+            try:
+                mlflow.log_metrics(final_metrics)
+            except Exception as e:
+                logger.warning(f"Failed to log final metrics to MLflow: {e}")
+    else:
+        logger.info("MLflow logging is disabled for evaluation.")
+        main()

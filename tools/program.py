@@ -30,6 +30,7 @@ import cv2
 import numpy as np
 import copy
 from argparse import ArgumentParser, RawDescriptionHelpFormatter
+import mlflow
 
 from ppocr.utils.stats import TrainingStats
 from ppocr.utils.save_load import save_model
@@ -39,6 +40,68 @@ from ppocr.utils.loggers import WandbLogger, Loggers
 from ppocr.utils import profiler
 from ppocr.data import build_dataloader
 from ppocr.utils.export_model import export
+
+
+class EarlyStopping:
+    """Early stopping utility to monitor validation metrics and stop training when no improvement."""
+    
+    def __init__(self, patience=10, min_delta=0.0, mode='max', restore_best_weights=True):
+        """
+        Args:
+            patience (int): Number of epochs to wait for improvement before stopping
+            min_delta (float): Minimum change to qualify as an improvement
+            mode (str): 'max' for metrics like accuracy/f1, 'min' for metrics like loss
+            restore_best_weights (bool): Whether to restore the best weights when stopping
+        """
+        self.patience = patience
+        self.min_delta = min_delta
+        self.mode = mode
+        self.restore_best_weights = restore_best_weights
+        
+        self.best_score = None
+        self.counter = 0
+        self.best_epoch = 0
+        self.should_stop = False
+        
+        if mode == 'min':
+            self.monitor_op = lambda current, best: current < (best - min_delta)
+        else:  # mode == 'max'
+            self.monitor_op = lambda current, best: current > (best + min_delta)
+    
+    def __call__(self, current_score, epoch):
+        """
+        Check if training should be stopped based on current validation score.
+        
+        Args:
+            current_score (float): Current validation metric value
+            epoch (int): Current epoch number
+            
+        Returns:
+            bool: True if training should stop, False otherwise
+        """
+        if self.best_score is None:
+            self.best_score = current_score
+            self.best_epoch = epoch
+        elif self.monitor_op(current_score, self.best_score):
+            self.best_score = current_score
+            self.best_epoch = epoch
+            self.counter = 0
+        else:
+            self.counter += 1
+            
+        if self.counter >= self.patience:
+            self.should_stop = True
+            
+        return self.should_stop
+    
+    def get_info(self):
+        """Get information about early stopping status."""
+        return {
+            'best_score': self.best_score,
+            'best_epoch': self.best_epoch,
+            'counter': self.counter,
+            'patience': self.patience
+        }
 
 
 class ArgsParser(ArgumentParser):
@@ -246,6 +309,19 @@ def train(
     train_stats = TrainingStats(log_smooth_window, ["lr"])
     model_average = False
     model.train()
+
+    # Initialize early stopping
+    early_stopping_config = config["Global"].get("early_stopping", {})
+    if early_stopping_config.get("enable", False):
+        early_stopping = EarlyStopping(
+            patience=early_stopping_config.get("patience", 10),
+            min_delta=early_stopping_config.get("min_delta", 0.001),
+            mode='max',  # We monitor hmean/f1 which should be maximized
+            restore_best_weights=early_stopping_config.get("restore_best_weights", True)
+        )
+        logger.info(f"Early stopping enabled with patience={early_stopping.patience}, min_delta={early_stopping.min_delta}")
+    else:
+        early_stopping = None
 
     use_srn = config["Architecture"]["algorithm"] == "SRN"
     extra_input_models = [
@@ -477,6 +553,15 @@ def train(
                     )
                 )
                 logger.info(strs)
+                
+                if os.getenv("MLFLOW_TRACKING_URI"):
+                    try:
+                        metrics_to_log = train_stats.get()
+                        mlflow.log_metrics(metrics_to_log, step=global_step)
+                    except Exception as e:
+                        logger.warning(
+                            f"Failed to log training metrics to MLflow: {e}"
+                        )
 
                 total_samples = 0
                 train_reader_cost = 0.0
@@ -512,6 +597,14 @@ def train(
                     ", ".join(["{}: {}".format(k, v) for k, v in cur_metric.items()])
                 )
                 logger.info(cur_metric_str)
+                
+                if os.getenv("MLFLOW_TRACKING_URI"):
+                    try:
+                        mlflow.log_metrics(cur_metric, step=global_step)
+                    except Exception as e:
+                        logger.warning(
+                            f"Failed to log evaluation metrics to MLflow: {e}"
+                        )
 
                 # logger metric
                 if log_writer is not None:
@@ -572,7 +665,45 @@ def train(
                         is_best=True, prefix="best_accuracy", metadata=best_model_dict
                     )
 
+                # Check early stopping
+                if early_stopping is not None:
+                    should_stop = early_stopping(cur_metric[main_indicator], epoch)
+                    early_info = early_stopping.get_info()
+                    
+                    if os.getenv("MLFLOW_TRACKING_URI"):
+                        try:
+                            early_stopping_metrics = {
+                                "early_stopping_counter": early_info['counter'],
+                                "early_stopping_best_score": early_info['best_score'],
+                                "early_stopping_best_epoch": early_info['best_epoch']
+                            }
+                            mlflow.log_metrics(early_stopping_metrics, step=global_step)
+                        except Exception as e:
+                            logger.warning(f"Failed to log early stopping metrics to MLflow: {e}")
+                    
+                    logger.info(f"Early stopping: {early_info['counter']}/{early_info['patience']} "
+                              f"(best: {early_info['best_score']:.4f} at epoch {early_info['best_epoch']})")
+                    
+                    if should_stop:
+                        logger.info(f"Early stopping triggered! Best {main_indicator}: {early_info['best_score']:.4f} "
+                                  f"at epoch {early_info['best_epoch']}")
+                        
+                        if os.getenv("MLFLOW_TRACKING_URI"):
+                            try:
+                                mlflow.log_metric("early_stopped", 1, step=global_step)
+                                mlflow.log_metric("early_stop_epoch", epoch, step=global_step)
+                            except Exception as e:
+                                logger.warning(f"Failed to log early stop flag to MLflow: {e}")
+                        
+                        # Break out of both inner and outer loops
+                        break
+
             reader_start = time.time()
+        
+        # Check if early stopping was triggered to break outer loop
+        if early_stopping is not None and early_stopping.should_stop:
+            logger.info("Training stopped early due to no improvement in validation metric")
+            break
         if dist.get_rank() == 0:
             prefix = "latest"
             if uniform_output_enabled:
@@ -637,6 +768,38 @@ def train(
         ", ".join(["{}: {}".format(k, v) for k, v in best_model_dict.items()])
     )
     logger.info(best_str)
+    
+    # Log early stopping final info
+    if early_stopping is not None:
+        early_info = early_stopping.get_info()
+        if early_stopping.should_stop:
+            logger.info(f"Training completed with early stopping after {early_info['counter']} epochs without improvement")
+            logger.info(f"Best validation {main_indicator}: {early_info['best_score']:.4f} achieved at epoch {early_info['best_epoch']}")
+        else:
+            logger.info(f"Training completed without early stopping. Current patience: {early_info['counter']}/{early_stopping.patience}")
+    
+    if os.getenv("MLFLOW_TRACKING_URI"):
+        try:
+            final_metrics = {
+                "final_" + k: v
+                for k, v in best_model_dict.items()
+                if isinstance(v, (int, float))
+            }
+            
+            # Add early stopping final metrics
+            if early_stopping is not None:
+                early_info = early_stopping.get_info()
+                final_metrics.update({
+                    "final_early_stopped": 1 if early_stopping.should_stop else 0,
+                    "final_early_stopping_best_score": early_info['best_score'],
+                    "final_early_stopping_best_epoch": early_info['best_epoch'],
+                    "final_early_stopping_counter": early_info['counter']
+                })
+            
+            mlflow.log_metrics(final_metrics)
+        except Exception as e:
+            logger.warning(f"Failed to log final metrics to MLflow: {e}")
+
     if dist.get_rank() == 0 and log_writer is not None:
         log_writer.close()
     return
